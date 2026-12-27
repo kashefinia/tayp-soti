@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111111">
+<title>تایپ صوتی فارسی</title>
+<style>
+  :root { --bg:#111; --card:#1c1c1e; --fg:#f5f5f5; --mut:#9a9a9f; --acc:#3b82f6; --red:#ef4444; --ok:#22c55e; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--fg);
+    font-family: Vazirmatn, "Noto Naskh Arabic", "Noto Sans Arabic", Tahoma, sans-serif; }
+  .app { display:flex; flex-direction:column; height:100%; max-width:720px; margin:0 auto; padding:12px 14px calc(14px + env(safe-area-inset-bottom)); gap:10px; }
+  header { display:flex; align-items:center; justify-content:space-between; }
+  h1 { font-size:19px; margin:0; }
+  .icon-btn { background:var(--card); color:var(--fg); border:0; border-radius:12px; padding:9px 12px; font:inherit; font-size:14px; }
+  .keybox { background:var(--card); border-radius:14px; padding:12px; display:none; flex-direction:column; gap:8px; }
+  .keybox.on { display:flex; }
+  .keybox p { margin:0; font-size:13px; color:var(--mut); line-height:1.8; }
+  .keybox input { direction:ltr; text-align:left; width:100%; padding:12px; border-radius:10px; border:1px solid #333; background:#0b0b0c; color:var(--fg); font-size:15px; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .row label { font-size:13px; color:var(--mut); display:flex; gap:6px; align-items:center; }
+  .primary { background:var(--acc); color:#fff; border:0; border-radius:10px; padding:11px 16px; font:inherit; font-size:15px; }
+  textarea { flex:1; width:100%; min-height:200px; resize:none; background:var(--card); color:var(--fg);
+    border:0; border-radius:16px; padding:14px; font:inherit; font-size:20px; line-height:1.9; outline:none; }
+  .meta { display:flex; justify-content:space-between; font-size:13px; color:var(--mut); }
+  .tools { display:grid; grid-template-columns:repeat(5,1fr); gap:6px; }
+  .tools button { background:var(--card); color:var(--fg); border:0; border-radius:12px; padding:10px 2px; font:inherit; font-size:13px; }
+  .tools button:disabled { opacity:.4; }
+  .status { text-align:center; font-size:14px; color:var(--mut); min-height:22px; }
+  .err { background:#3a1414; color:#fecaca; border-radius:12px; padding:10px 12px; font-size:14px; line-height:1.8; display:none; }
+  .err.on { display:block; }
+  .micwrap { display:flex; justify-content:center; padding-top:4px; }
+  #mic { width:84px; height:84px; border-radius:50%; border:0; background:var(--acc); color:#fff; box-shadow:0 6px 24px rgba(59,130,246,.35); display:flex; align-items:center; justify-content:center; }
+  #mic svg { width:38px; height:38px; }
+  #mic.live { background:var(--red); box-shadow:0 0 0 0 rgba(239,68,68,.6); animation:pulse 1.4s infinite; }
+  @keyframes pulse { 0%{box-shadow:0 0 0 0 rgba(239,68,68,.55)} 70%{box-shadow:0 0 0 22px rgba(239,68,68,0)} 100%{box-shadow:0 0 0 0 rgba(239,68,68,0)} }
+  .level { height:4px; background:#2a2a2d; border-radius:4px; overflow:hidden; }
+  .level i { display:block; height:100%; width:0; background:var(--ok); transition:width .08s; }
+  .toast { position:fixed; bottom:120px; left:50%; transform:translateX(-50%); background:#333; color:#fff; padding:8px 16px; border-radius:20px; font-size:14px; opacity:0; transition:opacity .2s; pointer-events:none; }
+  .toast.on { opacity:1; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <h1>تایپ صوتی فارسی</h1>
+    <button class="icon-btn" id="btnKey">کلید API</button>
+  </header>
+
+  <div class="keybox" id="keybox">
+    <p>کلید رایگان Gemini را از aistudio.google.com بگیرید و اینجا وارد کنید. کلید فقط روی همین گوشی می‌ماند و مستقیم به گوگل فرستاده می‌شود.</p>
+    <input id="key" type="password" placeholder="AIza..." autocomplete="off" spellcheck="false">
+    <div class="row">
+      <label><input type="checkbox" id="remember" checked> روی این گوشی ذخیره شود</label>
+      <button class="primary" id="saveKey">ذخیره</button>
+    </div>
+  </div>
+
+  <div class="err" id="err"></div>
+
+  <textarea id="text" placeholder="دکمه میکروفون را بزنید و صحبت کنید…"></textarea>
+  <div class="meta"><span id="counts">۰ کلمه</span><span id="pending"></span></div>
+
+  <div class="tools">
+    <button id="btnCopy">کپی</button>
+    <button id="btnShare">اشتراک</button>
+    <button id="btnUndo" disabled>واگرد</button>
+    <button id="btnDl">دانلود</button>
+    <button id="btnClear">پاک کردن</button>
+  </div>
+
+  <div class="level"><i id="lvl"></i></div>
+  <div class="status" id="status">برای شروع، دکمه میکروفون را بزنید</div>
+  <div class="micwrap">
+    <button id="mic" aria-label="شروع">
+      <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/></svg>
+    </button>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function(){
+  var $ = function(id){ return document.getElementById(id); };
+  var ta=$("text"), mic=$("mic"), statusEl=$("status"), errEl=$("err"), lvl=$("lvl");
+  var API = "https://generativelanguage.googleapis.com/v1beta/interactions";
+  var MODELS = ["gemini-transcribe-1", "gemini-3.5-transcribe"];
+  var modelIdx = 0, useSmart = true;
+  var TARGET_SR = 16000;
+
+  // ---------- storage ----------
+  function store(k,v){ try{ if(v===null) localStorage.removeItem(k); else localStorage.setItem(k,v);}catch(e){} }
+  function load(k){ try{ return localStorage.getItem(k);}catch(e){ return null; } }
+  var apiKey = load("gemini_key") || "";
+  ta.value = load("draft_text") || "";
+  if(!apiKey) $("keybox").classList.add("on");
+  $("key").value = apiKey;
+  $("btnKey").onclick = function(){ $("keybox").classList.toggle("on"); };
+  $("saveKey").onclick = function(){
+    apiKey = $("key").value.trim();
+    if(!apiKey){ showErr("کلید را وارد کنید."); return; }
+    store("gemini_key", $("remember").checked ? apiKey : null);
+    $("keybox").classList.remove("on"); clearErr(); toast("کلید ذخیره شد");
+  };
+
+  // ---------- ui helpers ----------
+  var fa = function(n){ return String(n).replace(/\d/g,function(d){return "۰۱۲۳۴۵۶۷۸۹"[d];}); };
+  var history=[];
+  function render(){
+    var t=ta.value.trim(); $("counts").textContent = fa(t?t.split(/\s+/).length:0)+" کلمه";
+    $("btnUndo").disabled = !history.length; store("draft_text", ta.value);
+  }
+  ta.addEventListener("input", render);
+  var tt; function toast(m){ var el=$("toast"); el.textContent=m; el.classList.add("on"); clearTimeout(tt); tt=setTimeout(function(){el.classList.remove("on");},1800); }
+  function showErr(m){ errEl.textContent=m; errEl.classList.add("on"); }
+  function clearErr(){ errEl.classList.remove("on"); errEl.textContent=""; }
+  function setStatus(m){ statusEl.textContent=m; }
+
+  // ---------- ordered insertion ----------
+  var seq=0, nextToWrite=0, results={}, inflight=0;
+  function updPending(){ $("pending").textContent = inflight ? "در حال تبدیل… ("+fa(inflight)+")" : ""; }
+  function flush(){
+    while(results.hasOwnProperty(nextToWrite)){
+      var txt=(results[nextToWrite]||"").trim(); delete results[nextToWrite]; nextToWrite++;
+      if(!txt) continue;
+      history.push(ta.value);
+      var v=ta.value; if(v && !/\s$/.test(v)) v+=" ";
+      ta.value = v+txt; ta.scrollTop=ta.scrollHeight;
+    }
+    render();
+  }
+
+  // ---------- gemini ----------
+  function extractText(j){
+    if(!j) return "";
+    if(typeof j.output_text==="string") return j.output_text;
+    if(j.outputText) return j.outputText;
+    var out=[];
+    (function walk(o,key){
+      if(!o || typeof o!=="object" || key==="input") return;
+      if(Array.isArray(o)){ o.forEach(function(x){walk(x);}); return; }
+      if(o.type==="text" && typeof o.text==="string"){ out.push(o.text); return; }
+      if(typeof o.text==="string" && !o.type){ out.push(o.text); return; }
+      for(var k in o){ if(k!=="input" && k!=="usage" && k!=="usage_metadata") walk(o[k],k); }
+    })(j);
+    return out.join(" ");
+  }
+  function transcribe(b64, id, attempt){
+    attempt=attempt||0;
+    var tc = { language_codes:["fa-IR"] };
+    if(useSmart) tc.mode = { type:"smart" };
+    var body = { model: MODELS[modelIdx], input:[{type:"audio", data:b64, mime_type:"audio/wav"}],
+                 generation_config:{ transcription_config: tc } };
+    return fetch(API, { method:"POST", headers:{ "Content-Type":"application/json", "x-goog-api-key":apiKey }, body:JSON.stringify(body) })
+    .then(function(r){ return r.text().then(function(t){ var j=null; try{ j=JSON.parse(t);}catch(e){} return {ok:r.ok,status:r.status,j:j,t:t}; }); })
+    .then(function(res){
+      if(res.ok) return extractText(res.j);
+      var msg = (res.j && res.j.error && res.j.error.message) || res.t || ("HTTP "+res.status);
+      if(res.status===400 && useSmart && attempt<2){ useSmart=false; return transcribe(b64,id,attempt+1); }
+      if(res.status===404 && modelIdx<MODELS.length-1){ modelIdx++; return transcribe(b64,id,attempt+1); }
+      if((res.status===429 || res.status>=500) && attempt<3){
+        return new Promise(function(ok){ setTimeout(ok, 1200*(attempt+1)); }).then(function(){ return transcribe(b64,id,attempt+1); });
+      }
+      if(res.status===400 && /API key/i.test(msg)) throw new Error("کلید API نامعتبر است. دوباره واردش کنید.");
+      if(res.status===403) throw new Error("دسترسی رد شد (۴۰۳). ممکن است Gemini در منطقه شما فعال نباشد یا کلید محدود شده باشد.\n"+msg);
+      if(res.status===429) throw new Error("سقف استفاده رایگان پر شده؛ کمی بعد دوباره امتحان کنید.");
+      throw new Error("خطای سرویس ("+res.status+"): "+msg);
+    });
+  }
+  function send(samples){
+    var id=seq++; inflight++; updPending();
+    var b64=wavBase64(samples, TARGET_SR);
+    transcribe(b64,id).then(function(txt){ results[id]=txt; },
+      function(e){ results[id]=""; var m=(e && e.message)||String(e);
+        if(/Failed to fetch|NetworkError|Load failed/i.test(m)) m="اتصال به سرور گوگل برقرار نشد. اینترنت یا دسترسی به گوگل را بررسی کنید.";
+        showErr(m); })
+    .then(function(){ inflight--; updPending(); flush(); });
+  }
+
+  // ---------- audio ----------
+  function wavBase64(f32, sr){
+    var n=f32.length, buf=new ArrayBuffer(44+n*2), v=new DataView(buf);
+    function s(o,str){ for(var i=0;i<str.length;i++) v.setUint8(o+i,str.charCodeAt(i)); }
+    s(0,"RIFF"); v.setUint32(4,36+n*2,true); s(8,"WAVE"); s(12,"fmt "); v.setUint32(16,16,true);
+    v.setUint16(20,1,true); v.setUint16(22,1,true); v.setUint32(24,sr,true); v.setUint32(28,sr*2,true);
+    v.setUint16(32,2,true); v.setUint16(34,16,true); s(36,"data"); v.setUint32(40,n*2,true);
+    for(var i=0,o=44;i<n;i++,o+=2){ var x=Math.max(-1,Math.min(1,f32[i])); v.setInt16(o, x<0?x*0x8000:x*0x7fff, true); }
+    var bytes=new Uint8Array(buf), bin="", CH=0x8000;
+    for(var i2=0;i2<bytes.length;i2+=CH) bin+=String.fromCharCode.apply(null, bytes.subarray(i2,i2+CH));
+    return btoa(bin);
+  }
+  var ctx=null, stream=null, src=null, proc=null, live=false;
+  var seg=[], segLen=0, speechMs=0, silenceMs=0, noiseFloor=0.006, preRoll=[];
+  var MAX_SEG_S=14, MIN_SPEECH_MS=250, END_SIL_MS=650;
+  function resample(input, inRate){
+    if(inRate===TARGET_SR) return new Float32Array(input);
+    var ratio=inRate/TARGET_SR, len=Math.floor(input.length/ratio), out=new Float32Array(len);
+    for(var i=0;i<len;i++){ var p=i*ratio, i0=Math.floor(p), f=p-i0; var a=input[i0]||0, b=input[i0+1]||a; out[i]=a+(b-a)*f; }
+    return out;
+  }
+  function cut(force){
+    if(segLen && speechMs>=MIN_SPEECH_MS){
+      var all=new Float32Array(segLen), o=0; seg.forEach(function(c){ all.set(c,o); o+=c.length; });
+      send(all);
+    }
+    seg=[]; segLen=0; speechMs=0; silenceMs=0;
+  }
+  function onAudio(e){
+    var inp=e.inputBuffer.getChannelData(0);
+    var chunk=resample(inp, ctx.sampleRate);
+    var sum=0; for(var i=0;i<chunk.length;i++) sum+=chunk[i]*chunk[i];
+    var rms=Math.sqrt(sum/chunk.length), ms=chunk.length/TARGET_SR*1000;
+    lvl.style.width=Math.min(100, rms*900)+"%";
+    var isSpeech = rms > Math.max(0.012, noiseFloor*2.8);
+    if(!isSpeech) noiseFloor = noiseFloor*0.97 + rms*0.03;
+    if(segLen===0 && !isSpeech){ preRoll.push(chunk); if(preRoll.length>3) preRoll.shift(); return; }
+    if(segLen===0){ preRoll.forEach(function(c){ seg.push(c); segLen+=c.length; }); preRoll=[]; }
+    seg.push(chunk); segLen+=chunk.length;
+    if(isSpeech){ speechMs+=ms; silenceMs=0; } else { silenceMs+=ms; }
+    var segS=segLen/TARGET_SR;
+    if((silenceMs>=END_SIL_MS && segS>1.2) || segS>=MAX_SEG_S) cut();
+  }
+  function start(){
+    if(!apiKey){ $("keybox").classList.add("on"); showErr("اول کلید API را وارد کنید."); return; }
+    if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+      showErr("این مرورگر به میکروفون دسترسی نمی‌دهد. فایل را در Google Chrome باز کنید."); return; }
+    clearErr();
+    navigator.mediaDevices.getUserMedia({audio:{channelCount:1, echoCancellation:true, noiseSuppression:true, autoGainControl:true}})
+    .then(function(s){
+      stream=s; ctx=new (window.AudioContext||window.webkitAudioContext)();
+      src=ctx.createMediaStreamSource(s); proc=ctx.createScriptProcessor(4096,1,1);
+      proc.onaudioprocess=onAudio; src.connect(proc); proc.connect(ctx.destination);
+      live=true; mic.classList.add("live"); setStatus("در حال گوش دادن… صحبت کنید");
+      if(navigator.wakeLock) navigator.wakeLock.request("screen").catch(function(){});
+    })
+    .catch(function(e){
+      var n=e&&e.name;
+      if(n==="NotAllowedError"||n==="SecurityError") showErr("اجازه میکروفون داده نشد. در Chrome روی آیکن کنار آدرس بزنید و میکروفون را مجاز کنید.");
+      else if(n==="NotFoundError") showErr("میکروفونی پیدا نشد.");
+      else showErr("خطا در دسترسی به میکروفون: "+(e&&e.message||n));
+    });
+  }
+  function stop(){
+    live=false; mic.classList.remove("live"); lvl.style.width="0";
+    try{ cut(true); }catch(e){}
+    try{ proc&&proc.disconnect(); src&&src.disconnect(); }catch(e){}
+    if(stream) stream.getTracks().forEach(function(t){t.stop();});
+    if(ctx) ctx.close(); ctx=null; stream=null; preRoll=[];
+    setStatus("برای شروع، دکمه میکروفون را بزنید");
+  }
+  mic.onclick=function(){ live?stop():start(); };
+
+  // ---------- toolbar ----------
+  $("btnCopy").onclick=function(){
+    var t=ta.value; if(!t){toast("متنی نیست");return;}
+    if(navigator.clipboard&&navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(function(){toast("کپی شد");},fb); else fb();
+    function fb(){ ta.select(); try{document.execCommand("copy"); toast("کپی شد");}catch(e){toast("کپی نشد");} }
+  };
+  $("btnShare").onclick=function(){ var t=ta.value; if(!t){toast("متنی نیست");return;}
+    if(navigator.share) navigator.share({text:t}).catch(function(){}); else $("btnCopy").onclick(); };
+  $("btnUndo").onclick=function(){ if(history.length){ ta.value=history.pop(); render(); } };
+  $("btnDl").onclick=function(){ var t=ta.value; if(!t){toast("متنی نیست");return;}
+    var a=document.createElement("a"); a.href=URL.createObjectURL(new Blob(["\ufeff"+t],{type:"text/plain;charset=utf-8"}));
+    a.download="matn-"+Date.now()+".txt"; document.body.appendChild(a); a.click(); a.remove(); };
+  $("btnClear").onclick=function(){ if(!ta.value) return; if(confirm("متن پاک شود؟")){ history.push(ta.value); ta.value=""; render(); } };
+  render();
+})();
+</script>
+</body>
+</html>
