@@ -39,13 +39,18 @@
   .level i { display:block; height:100%; width:0; background:var(--ok); transition:width .08s; }
   .toast { position:fixed; bottom:120px; left:50%; transform:translateX(-50%); background:#333; color:#fff; padding:8px 16px; border-radius:20px; font-size:14px; opacity:0; transition:opacity .2s; pointer-events:none; }
   .toast.on { opacity:1; }
+  .chip { background:#1f3b2a; color:#86efac; border-radius:999px; padding:7px 12px; font-size:13px; }
+  .chip.off { background:#3b2f14; color:#fcd34d; }
+  .chip.on { background:#13304f; color:#93c5fd; }
+  .offbox { background:var(--card); border-radius:14px; padding:10px 12px; display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:13px; color:var(--mut); }
+  .offbox.done .primary { display:none; }
 </style>
 </head>
 <body>
 <div class="app">
   <header>
     <h1>تایپ صوتی فارسی</h1>
-    <button class="icon-btn" id="btnKey">کلید API</button>
+    <div class="row"><span class="chip" id="mode">خودکار</span><button class="icon-btn" id="btnKey">کلید API</button></div>
   </header>
 
   <div class="keybox" id="keybox">
@@ -57,6 +62,7 @@
     </div>
   </div>
 
+  <div class="offbox" id="offbox"><span id="offtxt">حالت آفلاین: مدل دانلود نشده (حدود ۵۳ مگ)</span><button class="primary" id="btnModel">دانلود</button></div>
   <div class="err" id="err"></div>
 
   <textarea id="text" placeholder="دکمه میکروفون را بزنید و صحبت کنید…"></textarea>
@@ -83,16 +89,19 @@
 <script>
 (function(){
   var $ = function(id){ return document.getElementById(id); };
-  var ta=$("text"), mic=$("mic"), statusEl=$("status"), errEl=$("err"), lvl=$("lvl");
+  var ta=$("text"), mic=$("mic"), statusEl=$("status"), errEl=$("err"), lvl=$("lvl"), modeEl=$("mode");
   var WS_BASE = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=";
   var MODEL = "models/gemini-transcribe-live-1";
-  var TARGET_SR = 16000, CHUNK = 1600; // 100 ms
+  var TARGET_SR = 16000, CHUNK = 1600;
+  var PARTS = ["model.tar.gz.part0","model.tar.gz.part1","model.tar.gz.part2"], CACHE="vosk-fa-0.42";
+
+  if("serviceWorker" in navigator){ navigator.serviceWorker.register("sw.js").catch(function(){}); }
 
   function store(k,v){ try{ if(v===null) localStorage.removeItem(k); else localStorage.setItem(k,v);}catch(e){} }
   function load(k){ try{ return localStorage.getItem(k);}catch(e){ return null; } }
   var apiKey = load("gemini_key") || "";
+  var pref = load("mode_pref") || "auto"; // auto | online | offline
   ta.value = load("draft_text") || "";
-  if(!apiKey) $("keybox").classList.add("on");
   $("key").value = apiKey;
   $("btnKey").onclick = function(){ $("keybox").classList.toggle("on"); };
   $("saveKey").onclick = function(){
@@ -101,6 +110,18 @@
     store("gemini_key", $("remember").checked ? apiKey : null);
     $("keybox").classList.remove("on"); clearErr(); toast("کلید ذخیره شد");
   };
+  if(!apiKey && pref!=="offline") $("keybox").classList.add("on");
+
+  var PREF_LABEL={auto:"خودکار", online:"فقط آنلاین", offline:"فقط آفلاین"};
+  function showMode(active){
+    modeEl.className="chip"+(active==="offline"?" off":active==="online"?" on":"");
+    modeEl.textContent = PREF_LABEL[pref] + (active? (" · "+(active==="online"?"آنلاین":"آفلاین")) : "");
+  }
+  modeEl.onclick=function(){
+    if(live){ toast("اول ضبط را متوقف کنید"); return; }
+    pref = pref==="auto"?"online":pref==="online"?"offline":"auto"; store("mode_pref",pref); showMode(null);
+  };
+  showMode(null);
 
   var fa = function(n){ return String(n).replace(/\d/g,function(d){return "۰۱۲۳۴۵۶۷۸۹"[d];}); };
   var history=[], committed=ta.value, interim="";
@@ -117,81 +138,165 @@
     if(txt){ history.push(committed); if(committed && !/\s$/.test(committed)) committed+=" "; committed+=txt; }
     paint();
   }
-  var tt; function toast(m){ var el=$("toast"); el.textContent=m; el.classList.add("on"); clearTimeout(tt); tt=setTimeout(function(){el.classList.remove("on");},1800); }
+  var tt; function toast(m){ var el=$("toast"); el.textContent=m; el.classList.add("on"); clearTimeout(tt); tt=setTimeout(function(){el.classList.remove("on");},2200); }
   function showErr(m){ errEl.textContent=m; errEl.classList.add("on"); }
   function clearErr(){ errEl.classList.remove("on"); errEl.textContent=""; }
   function setStatus(m){ statusEl.textContent=m; }
 
-  // ---------- websocket session ----------
-  var ws=null, ready=false, queue=[], live=false, sessionTimer=null, reconnects=0;
+  // ================= offline model (Vosk) =================
+  var voskModel=null, voskLoading=null, rec=null, modelCached=false;
+  function checkCached(){
+    if(!window.caches) return Promise.resolve(false);
+    return caches.open(CACHE).then(function(c){ return Promise.all(PARTS.map(function(p){ return c.match(p); })); })
+      .then(function(r){ modelCached=r.every(Boolean); return modelCached; }).catch(function(){ return false; });
+  }
+  function offUI(){ $("offbox").classList.toggle("done",modelCached); $("offtxt").textContent = modelCached?"حالت آفلاین آماده است ✓":"حالت آفلاین: مدل دانلود نشده (حدود ۵۳ مگ)"; }
+  checkCached().then(offUI);
+  function downloadModel(){
+    if(!window.caches) return Promise.reject(new Error("مرورگر از ذخیره آفلاین پشتیبانی نمی‌کند."));
+    if(!navigator.onLine) return Promise.reject(new Error("برای دانلود مدل آفلاین، یک بار به اینترنت وصل شوید."));
+    $("btnModel").disabled=true;
+    return caches.open(CACHE).then(function(c){
+      var done=0;
+      return PARTS.reduce(function(p,part){
+        return p.then(function(){
+          return c.match(part).then(function(hit){
+            if(hit){ done++; return; }
+            $("offtxt").textContent="در حال دانلود مدل آفلاین… "+fa(Math.round(done/PARTS.length*100))+"٪";
+            return fetch(part,{cache:"no-store"}).then(function(r){ if(!r.ok) throw new Error("دانلود مدل ناموفق بود ("+r.status+")"); return c.put(part,r); }).then(function(){ done++; });
+          });
+        });
+      }, Promise.resolve());
+    }).then(function(){ modelCached=true; $("btnModel").disabled=false; offUI(); toast("مدل آفلاین ذخیره شد"); },
+            function(e){ $("btnModel").disabled=false; offUI(); throw e; });
+  }
+  $("btnModel").onclick=function(){ downloadModel().catch(function(e){ showErr(e.message); }); };
+  function loadScript(src){ return new Promise(function(ok,no){ if(window.Vosk) return ok(); var s=document.createElement("script"); s.src=src; s.onload=ok; s.onerror=function(){ no(new Error("بارگذاری موتور آفلاین ناموفق بود.")); }; document.head.appendChild(s); }); }
+  function getVosk(){
+    if(voskModel) return Promise.resolve(voskModel);
+    if(voskLoading) return voskLoading;
+    voskLoading = checkCached().then(function(ok){
+      if(!ok){ if(navigator.onLine) return downloadModel(); throw new Error("مدل آفلاین دانلود نشده. یک بار با اینترنت دکمه «دانلود» را بزنید."); }
+    }).then(function(){ return loadScript("vosk.js"); })
+    .then(function(){ return caches.open(CACHE); })
+    .then(function(c){ return Promise.all(PARTS.map(function(p){ return c.match(p).then(function(r){ return r.blob(); }); })); })
+    .then(function(blobs){
+      setStatus("در حال آماده‌سازی مدل آفلاین…");
+      var url=URL.createObjectURL(new Blob(blobs,{type:"application/gzip"}));
+      return window.Vosk.createModel(url);
+    }).then(function(m){ voskModel=m; voskLoading=null; return m; }, function(e){ voskLoading=null; throw e; });
+    return voskLoading;
+  }
+
+  // ================= online (Gemini Live) =================
+  var ws=null, ready=false, queue=[], sessionTimer=null, reconnects=0, everReady=false;
   function b64(int16){ var u=new Uint8Array(int16.buffer), s="", CH=0x8000; for(var i=0;i<u.length;i+=CH) s+=String.fromCharCode.apply(null,u.subarray(i,i+CH)); return btoa(s); }
   function openSession(){
     ready=false;
     var sock=new WebSocket(WS_BASE+encodeURIComponent(apiKey));
     ws=sock;
+    var connectTimer=setTimeout(function(){ if(ws===sock && !ready){ try{sock.close();}catch(e){} onlineFailed("زمان اتصال تمام شد"); } }, 6000);
     sock.onopen=function(){
-      sock.send(JSON.stringify({ setup:{ model:MODEL, generationConfig:{ responseModalities:["TEXT"] },
-        inputAudioTranscription:{ languageCodes:["fa-IR"] } } }));
+      sock.send(JSON.stringify({ setup:{ model:MODEL, generationConfig:{ responseModalities:["TEXT"] }, inputAudioTranscription:{ languageCodes:["fa-IR"] } } }));
     };
     sock.onmessage=function(ev){
       var handle=function(txt){
         var m; try{ m=JSON.parse(txt);}catch(e){ return; }
         if(m.setupComplete!==undefined){
-          ready=true; reconnects=0; clearErr();
-          setStatus("در حال گوش دادن… صحبت کنید");
+          clearTimeout(connectTimer); ready=true; everReady=true; reconnects=0; clearErr();
+          setStatus("در حال گوش دادن… صحبت کنید"); showMode("online");
           while(queue.length && sock.readyState===1) sock.send(queue.shift());
           clearTimeout(sessionTimer); sessionTimer=setTimeout(rotate, 9*60*1000);
           return;
         }
-        var c=m.serverContent; if(!c) { if(m.goAway) rotate(); return; }
+        var c=m.serverContent; if(!c){ if(m.goAway) rotate(); return; }
         if(c.interimInputTranscription){ interim=(c.interimInputTranscription.text||"").trim(); paint(); }
         if(c.inputTranscription){ commit(c.inputTranscription.text); }
       };
-      if(typeof ev.data==="string") handle(ev.data);
-      else if(ev.data && ev.data.text) ev.data.text().then(handle);
+      if(typeof ev.data==="string") handle(ev.data); else if(ev.data && ev.data.text) ev.data.text().then(handle);
     };
-    sock.onerror=function(){};
     sock.onclose=function(ev){
+      clearTimeout(connectTimer);
       if(ws!==sock) return;
-      ready=false;
-      if(interim){ commit(interim); }
-      if(!live) return;
-      if(ev.code===1008 || ev.code===1007 || /key|permission|denied|not found|invalid/i.test(ev.reason||"")){
-        stop(); showErr("اتصال رد شد: "+(ev.reason||ev.code)+"\nکلید API یا دسترسی منطقه را بررسی کنید."); return;
-      }
-      if(reconnects++<5){ setStatus("اتصال دوباره…"); setTimeout(function(){ if(live) openSession(); }, 400*reconnects); }
-      else { stop(); showErr("اتصال به گوگل قطع شد ("+(ev.reason||ev.code)+"). اینترنت یا VPN را بررسی کنید."); }
+      ready=false; if(interim) commit(interim);
+      if(!live || engine!=="online") return;
+      var reason=ev.reason||("کد "+ev.code);
+      if(ev.code===1008 || ev.code===1007 || /key|permission|denied|invalid/i.test(ev.reason||"")){ onlineFailed("کلید یا دسترسی رد شد: "+reason, true); return; }
+      if(everReady && reconnects++<3 && navigator.onLine){ setStatus("اتصال دوباره…"); setTimeout(function(){ if(live && engine==="online") openSession(); }, 400*reconnects); }
+      else onlineFailed(reason);
     };
   }
-  function rotate(){ // seamless restart before the 10-minute limit
-    if(!live) return;
+  function closeOnline(){
+    clearTimeout(sessionTimer);
+    var sock=ws; ws=null; ready=false; queue=[];
+    if(sock){ try{ sock.send(JSON.stringify({realtimeInput:{audioStreamEnd:true}})); }catch(e){}
+      var s2=sock; s2.onmessage=function(ev){ var t=typeof ev.data==="string"?ev.data:null; if(!t) return; try{ var m=JSON.parse(t); if(m.serverContent&&m.serverContent.inputTranscription) commit(m.serverContent.inputTranscription.text);}catch(e){} };
+      setTimeout(function(){ try{s2.close();}catch(e){} if(interim) commit(interim); }, 2000); }
+  }
+  function rotate(){
+    if(!live || engine!=="online") return;
     var old=ws; ws=null; try{ old.send(JSON.stringify({realtimeInput:{audioStreamEnd:true}})); }catch(e){}
     setTimeout(function(){ try{old.close();}catch(e){} }, 1500);
     openSession();
   }
-  function sendAudio(int16){
+  function sendOnline(int16){
     var msg=JSON.stringify({ realtimeInput:{ audio:{ data:b64(int16), mimeType:"audio/pcm;rate=16000" } } });
-    if(ws && ready && ws.readyState===1) ws.send(msg);
-    else { queue.push(msg); if(queue.length>50) queue.shift(); }
+    if(ws && ready && ws.readyState===1) ws.send(msg); else { queue.push(msg); if(queue.length>60) queue.shift(); }
+  }
+  function onlineFailed(why, hard){
+    if(!live) return;
+    if(pref==="auto" && !hard){ toast("اینترنت/اتصال قطع شد؛ رفتم روی حالت آفلاین"); switchTo("offline"); }
+    else if(pref==="auto" && hard){ showErr(why); switchTo("offline"); }
+    else { stop(); showErr("اتصال آنلاین برقرار نشد ("+why+"). اینترنت/VPN یا کلید را بررسی کنید."); }
   }
 
-  // ---------- audio ----------
+  // ================= engine switching (only one active at a time) =================
+  var engine=null, live=false;
+  function startOffline(){
+    engine="offline"; showMode("offline"); setStatus("در حال بارگذاری مدل آفلاین…");
+    return getVosk().then(function(m){
+      if(!live || engine!=="offline") return;
+      rec = new m.KaldiRecognizer(ctx.sampleRate);
+      rec.on("partialresult", function(msg){ if(engine==="offline"){ interim=((msg.result&&msg.result.partial)||"").trim(); paint(); } });
+      rec.on("result", function(msg){ if(engine==="offline") commit(msg.result&&msg.result.text); });
+      setStatus("آفلاین — در حال گوش دادن…");
+    }).catch(function(e){
+      if(!live) return;
+      if(pref==="auto" && navigator.onLine && apiKey){ toast("مدل آفلاین در دسترس نیست؛ آنلاین ادامه می‌دهم"); switchTo("online"); }
+      else { stop(); showErr(e.message||String(e)); }
+    });
+  }
+  function stopOffline(){ if(rec){ try{ rec.retrieveFinalResult(); }catch(e){} var r=rec; rec=null; setTimeout(function(){ try{r.remove();}catch(e){} },1500); } }
+  function switchTo(target){
+    if(engine===target) return;
+    if(interim) commit(interim);
+    if(engine==="online") closeOnline(); else if(engine==="offline") stopOffline();
+    engine=null;
+    if(!live) return;
+    if(target==="online"){ if(!apiKey){ stop(); $("keybox").classList.add("on"); showErr("برای حالت آنلاین کلید API لازم است."); return; }
+      engine="online"; everReady=false; reconnects=0; setStatus("در حال اتصال…"); showMode("online"); openSession(); }
+    else startOffline();
+  }
+  window.addEventListener("offline", function(){ if(live && engine==="online" && pref==="auto") { toast("اینترنت قطع شد؛ حالت آفلاین"); switchTo("offline"); } });
+
+  // ================= audio =================
   var ctx=null, stream=null, src=null, proc=null, pend=new Int16Array(0);
   function onAudio(e){
     if(!live) return;
-    var inp=e.inputBuffer.getChannelData(0), inRate=ctx.sampleRate, ratio=inRate/TARGET_SR;
-    var len=Math.floor(inp.length/ratio), out=new Int16Array(len), sum=0;
-    for(var i=0;i<len;i++){
-      var p=i*ratio, i0=Math.floor(p), f=p-i0, a=inp[i0]||0, b=inp[i0+1]||a, x=a+(b-a)*f;
-      sum+=x*x; x=Math.max(-1,Math.min(1,x)); out[i]= x<0?x*0x8000:x*0x7fff;
-    }
-    lvl.style.width=Math.min(100, Math.sqrt(sum/Math.max(1,len))*900)+"%";
+    var inp=e.inputBuffer.getChannelData(0);
+    var sum=0; for(var k=0;k<inp.length;k+=4) sum+=inp[k]*inp[k];
+    lvl.style.width=Math.min(100, Math.sqrt(sum/(inp.length/4))*900)+"%";
+    if(engine==="offline"){ if(rec){ try{ rec.acceptWaveformFloat(new Float32Array(inp), ctx.sampleRate); }catch(err){} } return; }
+    if(engine!=="online") return;
+    var ratio=ctx.sampleRate/TARGET_SR, len=Math.floor(inp.length/ratio), out=new Int16Array(len);
+    for(var i=0;i<len;i++){ var p=i*ratio, i0=Math.floor(p), f=p-i0, a=inp[i0]||0, b=inp[i0+1]||a, x=a+(b-a)*f; x=Math.max(-1,Math.min(1,x)); out[i]= x<0?x*0x8000:x*0x7fff; }
     var merged=new Int16Array(pend.length+out.length); merged.set(pend); merged.set(out,pend.length);
-    var o=0; while(merged.length-o>=CHUNK){ sendAudio(merged.slice(o,o+CHUNK)); o+=CHUNK; }
+    var o=0; while(merged.length-o>=CHUNK){ sendOnline(merged.slice(o,o+CHUNK)); o+=CHUNK; }
     pend=merged.slice(o);
   }
   function start(){
-    if(!apiKey){ $("keybox").classList.add("on"); showErr("اول کلید API را وارد کنید."); return; }
+    var target = pref==="offline" ? "offline" : pref==="online" ? "online" : (navigator.onLine && apiKey ? "online" : "offline");
+    if(target==="online" && !apiKey){ $("keybox").classList.add("on"); showErr("اول کلید API را وارد کنید."); return; }
     if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){ showErr("این مرورگر به میکروفون دسترسی نمی‌دهد. در Google Chrome باز کنید."); return; }
     clearErr();
     navigator.mediaDevices.getUserMedia({audio:{channelCount:1, echoCancellation:true, noiseSuppression:true, autoGainControl:true}})
@@ -199,9 +304,8 @@
       stream=s; ctx=new (window.AudioContext||window.webkitAudioContext)();
       src=ctx.createMediaStreamSource(s); proc=ctx.createScriptProcessor(2048,1,1);
       proc.onaudioprocess=onAudio; src.connect(proc); proc.connect(ctx.destination);
-      live=true; queue=[]; pend=new Int16Array(0); reconnects=0;
-      mic.classList.add("live"); setStatus("در حال اتصال…");
-      openSession();
+      live=true; queue=[]; pend=new Int16Array(0); mic.classList.add("live");
+      switchTo(target);
       if(navigator.wakeLock) navigator.wakeLock.request("screen").catch(function(){});
     })
     .catch(function(e){
@@ -212,21 +316,17 @@
     });
   }
   function stop(){
-    live=false; mic.classList.remove("live"); lvl.style.width="0"; clearTimeout(sessionTimer);
+    if(engine==="online"){ if(pend.length && ws && ready){ try{ ws.send(JSON.stringify({realtimeInput:{audio:{data:b64(pend),mimeType:"audio/pcm;rate=16000"}}})); }catch(e){} } closeOnline(); }
+    else if(engine==="offline") stopOffline();
+    engine=null; live=false; mic.classList.remove("live"); lvl.style.width="0";
     try{ proc&&proc.disconnect(); src&&src.disconnect(); }catch(e){}
     if(stream) stream.getTracks().forEach(function(t){t.stop();});
-    if(ctx) ctx.close(); ctx=null; stream=null;
-    var sock=ws;
-    if(sock){
-      try{ if(pend.length) sock.send(JSON.stringify({realtimeInput:{audio:{data:b64(pend),mimeType:"audio/pcm;rate=16000"}}})); sock.send(JSON.stringify({realtimeInput:{audioStreamEnd:true}})); }catch(e){}
-      setTimeout(function(){ if(ws===sock){ try{sock.close();}catch(e){} ws=null; if(interim) commit(interim); } }, 2500);
-    }
-    pend=new Int16Array(0);
-    setStatus("برای شروع، دکمه میکروفون را بزنید");
+    if(ctx) ctx.close(); ctx=null; stream=null; pend=new Int16Array(0);
+    showMode(null); setStatus("برای شروع، دکمه میکروفون را بزنید");
   }
   mic.onclick=function(){ live?stop():start(); };
 
-  // ---------- toolbar ----------
+  // ================= toolbar =================
   $("btnCopy").onclick=function(){
     var t=ta.value; if(!t){toast("متنی نیست");return;}
     if(navigator.clipboard&&navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(function(){toast("کپی شد");},fb); else fb();
@@ -242,5 +342,6 @@
   paint();
 })();
 </script>
+
 </body>
 </html>
