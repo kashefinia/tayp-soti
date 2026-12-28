@@ -44,13 +44,15 @@
   .chip.on { background:#13304f; color:#93c5fd; }
   .offbox { background:var(--card); border-radius:14px; padding:10px 12px; display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:13px; color:var(--mut); }
   .offbox.done .primary { display:none; }
+  .credit { text-align:center; font-size:11px; color:#666; }
+  .credit a { color:#777; }
 </style>
 </head>
 <body>
 <div class="app">
   <header>
     <h1>تایپ صوتی فارسی</h1>
-    <div class="row"><span class="chip" id="mode">خودکار</span><button class="icon-btn" id="btnKey">کلید API</button></div>
+    <div class="row"><span class="chip" id="mode">TinyASR</span><button class="icon-btn" id="btnKey">کلید API</button></div>
   </header>
 
   <div class="keybox" id="keybox">
@@ -62,7 +64,7 @@
     </div>
   </div>
 
-  <div class="offbox" id="offbox"><span id="offtxt">حالت آفلاین: مدل دانلود نشده (حدود ۵۳ مگ)</span><button class="primary" id="btnModel">دانلود</button></div>
+  <div class="offbox" id="offbox"><span id="offtxt">مدل تلگرام (TinyASR) دانلود نشده — حدود ۳۹ مگ، فقط یک بار</span><button class="primary" id="btnModel">دانلود</button></div>
   <div class="err" id="err"></div>
 
   <textarea id="text" placeholder="دکمه میکروفون را بزنید و صحبت کنید…"></textarea>
@@ -85,6 +87,7 @@
   </div>
 </div>
 <div class="toast" id="toast"></div>
+<div class="credit">موتور روی گوشی: <a href="https://github.com/dkaraush/tinyasr">TinyASR تلگرام</a> (GPL-3.0)</div>
 
 <script>
 (function(){
@@ -93,14 +96,15 @@
   var WS_BASE = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=";
   var MODEL = "models/gemini-transcribe-live-1";
   var TARGET_SR = 16000, CHUNK = 1600;
-  var PARTS = ["model.tar.gz.part0","model.tar.gz.part1","model.tar.gz.part2"], CACHE="vosk-fa-0.42";
+  var TFILES = ["tiny/fa.tzf.gz","tiny/silero_vad.onnx.gz","tiny/tinypar.tpar.gz","tiny/engine.wasm"], CACHE="tinyasr-fa-v2";
+  if(window.caches){ caches.delete("vosk-fa-0.42").catch(function(){}); }
 
   if("serviceWorker" in navigator){ navigator.serviceWorker.register("sw.js").catch(function(){}); }
 
   function store(k,v){ try{ if(v===null) localStorage.removeItem(k); else localStorage.setItem(k,v);}catch(e){} }
   function load(k){ try{ return localStorage.getItem(k);}catch(e){ return null; } }
   var apiKey = load("gemini_key") || "";
-  var pref = load("mode_pref") || "auto"; // auto | online | offline
+  var pref = load("mode_pref2") || "offline"; // offline = TinyASR on the phone (default) | online = Gemini
   ta.value = load("draft_text") || "";
   $("key").value = apiKey;
   $("btnKey").onclick = function(){ $("keybox").classList.toggle("on"); };
@@ -110,16 +114,19 @@
     store("gemini_key", $("remember").checked ? apiKey : null);
     $("keybox").classList.remove("on"); clearErr(); toast("کلید ذخیره شد");
   };
-  if(!apiKey && pref!=="offline") $("keybox").classList.add("on");
+  if(!apiKey && pref==="online") $("keybox").classList.add("on");
 
-  var PREF_LABEL={auto:"خودکار", online:"فقط آنلاین", offline:"فقط آفلاین"};
+  var PREF_LABEL={offline:"TinyASR تلگرام", online:"Gemini آنلاین"};
   function showMode(active){
-    modeEl.className="chip"+(active==="offline"?" off":active==="online"?" on":"");
-    modeEl.textContent = PREF_LABEL[pref] + (active? (" · "+(active==="online"?"آنلاین":"آفلاین")) : "");
+    var a=active||pref;
+    modeEl.className="chip"+(a==="online"?" on":"");
+    modeEl.textContent = a==="online" ? "Gemini آنلاین" : "TinyASR تلگرام";
   }
   modeEl.onclick=function(){
     if(live){ toast("اول ضبط را متوقف کنید"); return; }
-    pref = pref==="auto"?"online":pref==="online"?"offline":"auto"; store("mode_pref",pref); showMode(null);
+    pref = pref==="offline"?"online":"offline"; store("mode_pref2",pref); showMode(null);
+    toast(pref==="online" ? "موتور: Gemini (اینترنت و کلید لازم است)" : "موتور: TinyASR تلگرام (روی گوشی، بدون اینترنت)");
+    if(pref==="online" && !apiKey) $("keybox").classList.add("on");
   };
   showMode(null);
 
@@ -132,7 +139,7 @@
     var t=v.trim(); $("counts").textContent = fa(t?t.split(/\s+/).length:0)+" کلمه";
     $("btnUndo").disabled=!history.length; store("draft_text", committed);
   }
-  ta.addEventListener("input", function(){ committed=ta.value; interim=""; paint(); });
+  ta.addEventListener("input", function(){ committed=ta.value; interim=""; if(tSess){ tBase=committed; tWords=[]; } paint(); });
   function commit(txt){
     txt=(txt||"").trim(); interim="";
     if(txt){ history.push(committed); if(committed && !/\s$/.test(committed)) committed+=" "; committed+=txt; }
@@ -143,49 +150,101 @@
   function clearErr(){ errEl.classList.remove("on"); errEl.textContent=""; }
   function setStatus(m){ statusEl.textContent=m; }
 
-  // ================= offline model (Vosk) =================
-  var voskModel=null, voskLoading=null, rec=null, modelCached=false;
+  // ================= TinyASR (Telegram, on-device) =================
+  var modelCached=false, tw=null, twReady=null, tSess=false, tBase="", tWords=[], tPart=[], rsAcc=0, rsCnt=0, rsPos=0;
   function checkCached(){
     if(!window.caches) return Promise.resolve(false);
-    return caches.open(CACHE).then(function(c){ return Promise.all(PARTS.map(function(p){ return c.match(p); })); })
+    return caches.open(CACHE).then(function(c){ return Promise.all(TFILES.map(function(p){ return c.match(p); })); })
       .then(function(r){ modelCached=r.every(Boolean); return modelCached; }).catch(function(){ return false; });
   }
-  function offUI(){ $("offbox").classList.toggle("done",modelCached); $("offtxt").textContent = modelCached?"حالت آفلاین آماده است ✓":"حالت آفلاین: مدل دانلود نشده (حدود ۵۳ مگ)"; }
-  checkCached().then(offUI);
+  function offUI(){ $("offbox").classList.toggle("done",modelCached); $("offtxt").textContent = modelCached?"مدل تلگرام (TinyASR) آماده است ✓ بدون اینترنت هم کار می‌کند":"مدل تلگرام (TinyASR) دانلود نشده — حدود ۳۹ مگ، فقط یک بار"; }
+  checkCached().then(function(ok){ offUI(); if(ok) setTimeout(function(){ getTiny().catch(function(){}); }, 800); });
+  function fetchBuf(url, onProg){
+    return fetch(url,{cache:"no-store"}).then(function(r){
+      if(!r.ok) throw new Error("دانلود ناموفق بود ("+r.status+")");
+      var total=+r.headers.get("content-length")||0;
+      if(!r.body || !r.body.getReader || !onProg) return r.arrayBuffer();
+      var rd=r.body.getReader(), parts=[], got=0;
+      function pump(){ return rd.read().then(function(x){ if(x.done) return new Blob(parts).arrayBuffer(); parts.push(x.value); got+=x.value.length; onProg(got,total); return pump(); }); }
+      return pump();
+    });
+  }
   function downloadModel(){
     if(!window.caches) return Promise.reject(new Error("مرورگر از ذخیره آفلاین پشتیبانی نمی‌کند."));
-    if(!navigator.onLine) return Promise.reject(new Error("برای دانلود مدل آفلاین، یک بار به اینترنت وصل شوید."));
+    if(!navigator.onLine) return Promise.reject(new Error("برای دانلود مدل، یک بار به اینترنت وصل شوید."));
     $("btnModel").disabled=true;
-    return caches.open(CACHE).then(function(c){
-      var done=0;
-      return PARTS.reduce(function(p,part){
-        return p.then(function(){
-          return c.match(part).then(function(hit){
-            if(hit){ done++; return; }
-            $("offtxt").textContent="در حال دانلود مدل آفلاین… "+fa(Math.round(done/PARTS.length*100))+"٪";
-            return fetch(part,{cache:"no-store"}).then(function(r){ if(!r.ok) throw new Error("دانلود مدل ناموفق بود ("+r.status+")"); return c.put(part,r); }).then(function(){ done++; });
-          });
-        });
-      }, Promise.resolve());
-    }).then(function(){ modelCached=true; $("btnModel").disabled=false; offUI(); toast("مدل آفلاین ذخیره شد"); },
+    var c;
+    return caches.open(CACHE).then(function(cc){ c=cc; return c.match("tiny/engine.wasm"); }).then(function(hit){
+      if(hit) return;
+      $("offtxt").textContent="در حال دانلود موتور…";
+      return fetchBuf("tiny/tinyasr-relaxed.wasm").catch(function(){ return null; }).then(function(b){
+        if(b && WebAssembly.validate(b)) return b;
+        return fetchBuf("tiny/tinyasr.wasm");
+      }).then(function(b){ return c.put("tiny/engine.wasm", new Response(b,{headers:{"content-type":"application/wasm"}})); });
+    }).then(function(){
+      var list=["tiny/silero_vad.onnx.gz","tiny/tinypar.tpar.gz","tiny/fa.tzf.gz"];
+      return list.reduce(function(p,f){ return p.then(function(){ return c.match(f).then(function(hit){
+        if(hit) return;
+        return fetchBuf(f, function(g,t){ if(f.indexOf("fa.tzf")>=0) $("offtxt").textContent="در حال دانلود مدل فارسی… "+fa(t?Math.round(g/t*100):Math.round(g/1e6))+(t?"٪":" مگ"); })
+          .then(function(b){ return c.put(f, new Response(b)); });
+      }); }); }, Promise.resolve());
+    }).then(function(){ modelCached=true; $("btnModel").disabled=false; offUI(); toast("مدل تلگرام ذخیره شد"); },
             function(e){ $("btnModel").disabled=false; offUI(); throw e; });
   }
-  $("btnModel").onclick=function(){ downloadModel().catch(function(e){ showErr(e.message); }); };
-  function loadScript(src){ return new Promise(function(ok,no){ if(window.Vosk) return ok(); var s=document.createElement("script"); s.src=src; s.onload=ok; s.onerror=function(){ no(new Error("بارگذاری موتور آفلاین ناموفق بود.")); }; document.head.appendChild(s); }); }
-  function getVosk(){
-    if(voskModel) return Promise.resolve(voskModel);
-    if(voskLoading) return voskLoading;
-    voskLoading = checkCached().then(function(ok){
-      if(!ok){ if(navigator.onLine) return downloadModel(); throw new Error("مدل آفلاین دانلود نشده. یک بار با اینترنت دکمه «دانلود» را بزنید."); }
-    }).then(function(){ return loadScript("vosk.js"); })
-    .then(function(){ return caches.open(CACHE); })
-    .then(function(c){ return Promise.all(PARTS.map(function(p){ return c.match(p).then(function(r){ return r.blob(); }); })); })
-    .then(function(blobs){
-      setStatus("در حال آماده‌سازی مدل آفلاین…");
-      var url=URL.createObjectURL(new Blob(blobs,{type:"application/gzip"}));
-      return window.Vosk.createModel(url);
-    }).then(function(m){ voskModel=m; voskLoading=null; return m; }, function(e){ voskLoading=null; throw e; });
-    return voskLoading;
+  $("btnModel").onclick=function(){ downloadModel().then(function(){ return getTiny(); }).catch(function(e){ showErr(e.message||String(e)); }); };
+  function gunzip(buf){
+    var b=new Uint8Array(buf,0,Math.min(2,buf.byteLength));
+    if(b[0]!==0x1f || b[1]!==0x8b) return Promise.resolve(buf);
+    if(!window.DecompressionStream) return Promise.reject(new Error("مرورگر قدیمی است؛ Chrome را به‌روز کنید."));
+    return new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+  }
+  function getTiny(){
+    if(twReady) return twReady;
+    twReady = checkCached().then(function(ok){
+      if(!ok){ if(navigator.onLine) return downloadModel(); throw new Error("مدل تلگرام دانلود نشده. یک بار با اینترنت دکمه «دانلود» را بزنید."); }
+    }).then(function(){ return caches.open(CACHE); })
+    .then(function(c){ return Promise.all(TFILES.map(function(p){ return c.match(p).then(function(r){ return r.arrayBuffer(); }); })); })
+    .then(function(b){ return Promise.all([gunzip(b[0]),gunzip(b[1]),gunzip(b[2]),b[3]]); })
+    .then(function(b){
+      return new Promise(function(ok,no){
+        var w=new Worker("tiny/worker.js");
+        w.onmessage=function(ev){ var m=ev.data;
+          if(m.type==="ready"){ tw=w; w.onmessage=onTiny; ok(w); }
+          else if(m.type==="error"){ w.terminate(); no(new Error("بارگذاری مدل ناموفق: "+m.text)); } };
+        w.onerror=function(e){ e.preventDefault&&e.preventDefault(); no(new Error("موتور TinyASR اجرا نشد")); };
+        w.postMessage({type:"init", model:b[0], vad:b[1], para:b[2], wasm:b[3]}, [b[0],b[1],b[2],b[3]]);
+      });
+    });
+    twReady.catch(function(){ twReady=null; });
+    return twReady;
+  }
+  function wjoin(ws){
+    var o=""; for(var i=0;i<ws.length;i++){ var t=ws[i].text||""; if(t==="\n"||t==="\n\n"){ o=o.replace(/ +$/,"")+t; continue; }
+      if(o && !ws[i].join && !/\n$/.test(o)) o+=" "; o+=t; } return o;
+  }
+  function tinyPaint(){
+    var w=wjoin(tWords);
+    committed = tBase + (tBase && w && !/\s$/.test(tBase) ? " " : "") + w;
+    interim = tSess ? wjoin(tPart) : "";
+    paint();
+  }
+  function onTiny(ev){
+    var m=ev.data;
+    if(m.type==="events"){
+      if(!tSess && !m.final) {}
+      for(var i=0;i<m.ev.length;i++){ var e=m.ev[i];
+        if(e.type==="commit"){ tWords=tWords.concat(e.words||[]); tPart=[]; }
+        else if(e.type==="replace"){ tWords=(e.words||[]).slice(); tPart=[]; }
+        else if(e.type==="partial"){ tPart=(e.open||[]).concat(e.tail||[]); } }
+      tinyPaint();
+    } else if(m.type==="stopped"){ tSess=false; tPart=[]; tinyPaint(); }
+    else if(m.type==="error"){ showErr("خطای موتور: "+m.text); }
+  }
+  function tinyPush(inp, sr){
+    // box-filter downsample to 16 kHz, stateful across chunks
+    var ratio=sr/TARGET_SR, out=new Float32Array(Math.ceil(inp.length/ratio)+2), n=0;
+    for(var i=0;i<inp.length;i++){ rsAcc+=inp[i]; rsCnt++; rsPos+=1; if(rsPos>=ratio){ out[n++]=rsAcc/rsCnt; rsAcc=0; rsCnt=0; rsPos-=ratio; } }
+    if(n && tw){ var x=out.slice(0,n); tw.postMessage({type:"audio", x:x}, [x.buffer]); }
   }
 
   // ================= online (Gemini Live) =================
@@ -245,28 +304,27 @@
   }
   function onlineFailed(why, hard){
     if(!live) return;
-    if(pref==="auto" && !hard){ toast("اینترنت/اتصال قطع شد؛ رفتم روی حالت آفلاین"); switchTo("offline"); }
-    else if(pref==="auto" && hard){ showErr(why); switchTo("offline"); }
-    else { stop(); showErr("اتصال آنلاین برقرار نشد ("+why+"). اینترنت/VPN یا کلید را بررسی کنید."); }
+    if(modelCached){ if(hard) showErr(why); toast("Gemini وصل نشد؛ رفتم روی TinyASR"); switchTo("offline"); }
+    else { stop(); showErr("اتصال آنلاین برقرار نشد ("+why+"). اینترنت/VPN یا کلید را بررسی کنید، یا موتور TinyASR را انتخاب کنید."); }
   }
 
   // ================= engine switching (only one active at a time) =================
   var engine=null, live=false;
   function startOffline(){
-    engine="offline"; showMode("offline"); setStatus("در حال بارگذاری مدل آفلاین…");
-    return getVosk().then(function(m){
+    engine="offline"; showMode("offline"); setStatus(tw?"":"در حال بارگذاری مدل تلگرام…");
+    return getTiny().then(function(w){
       if(!live || engine!=="offline") return;
-      rec = new m.KaldiRecognizer(ctx.sampleRate);
-      rec.on("partialresult", function(msg){ if(engine==="offline"){ interim=((msg.result&&msg.result.partial)||"").trim(); paint(); } });
-      rec.on("result", function(msg){ if(engine==="offline") commit(msg.result&&msg.result.text); });
-      setStatus("آفلاین — در حال گوش دادن…");
+      if(interim) commit(interim);
+      history.push(committed); tBase=committed; tWords=[]; tPart=[]; rsAcc=0; rsCnt=0; rsPos=0; tSess=true;
+      w.postMessage({type:"start", lang:"fa"});
+      setStatus("TinyASR — در حال گوش دادن… صحبت کنید");
     }).catch(function(e){
       if(!live) return;
-      if(pref==="auto" && navigator.onLine && apiKey){ toast("مدل آفلاین در دسترس نیست؛ آنلاین ادامه می‌دهم"); switchTo("online"); }
+      if(navigator.onLine && apiKey){ toast("مدل تلگرام در دسترس نیست؛ با Gemini ادامه می‌دهم"); switchTo("online"); }
       else { stop(); showErr(e.message||String(e)); }
     });
   }
-  function stopOffline(){ if(rec){ try{ rec.retrieveFinalResult(); }catch(e){} var r=rec; rec=null; setTimeout(function(){ try{r.remove();}catch(e){} },1500); } }
+  function stopOffline(){ if(tw && tSess){ tw.postMessage({type:"stop"}); } }
   function switchTo(target){
     if(engine===target) return;
     if(interim) commit(interim);
@@ -277,7 +335,7 @@
       engine="online"; everReady=false; reconnects=0; setStatus("در حال اتصال…"); showMode("online"); openSession(); }
     else startOffline();
   }
-  window.addEventListener("offline", function(){ if(live && engine==="online" && pref==="auto") { toast("اینترنت قطع شد؛ حالت آفلاین"); switchTo("offline"); } });
+  window.addEventListener("offline", function(){ if(live && engine==="online" && modelCached) { toast("اینترنت قطع شد؛ رفتم روی TinyASR"); switchTo("offline"); } });
 
   // ================= audio =================
   var ctx=null, stream=null, src=null, proc=null, pend=new Int16Array(0);
@@ -286,7 +344,7 @@
     var inp=e.inputBuffer.getChannelData(0);
     var sum=0; for(var k=0;k<inp.length;k+=4) sum+=inp[k]*inp[k];
     lvl.style.width=Math.min(100, Math.sqrt(sum/(inp.length/4))*900)+"%";
-    if(engine==="offline"){ if(rec){ try{ rec.acceptWaveformFloat(new Float32Array(inp), ctx.sampleRate); }catch(err){} } return; }
+    if(engine==="offline"){ if(tSess) tinyPush(inp, ctx.sampleRate); return; }
     if(engine!=="online") return;
     var ratio=ctx.sampleRate/TARGET_SR, len=Math.floor(inp.length/ratio), out=new Int16Array(len);
     for(var i=0;i<len;i++){ var p=i*ratio, i0=Math.floor(p), f=p-i0, a=inp[i0]||0, b=inp[i0+1]||a, x=a+(b-a)*f; x=Math.max(-1,Math.min(1,x)); out[i]= x<0?x*0x8000:x*0x7fff; }
@@ -295,7 +353,7 @@
     pend=merged.slice(o);
   }
   function start(){
-    var target = pref==="offline" ? "offline" : pref==="online" ? "online" : (navigator.onLine && apiKey ? "online" : "offline");
+    var target = pref==="online" ? "online" : "offline";
     if(target==="online" && !apiKey){ $("keybox").classList.add("on"); showErr("اول کلید API را وارد کنید."); return; }
     if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){ showErr("این مرورگر به میکروفون دسترسی نمی‌دهد. در Google Chrome باز کنید."); return; }
     clearErr();
