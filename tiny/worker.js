@@ -1,4 +1,4 @@
-// TinyASR (Telegram, GPL-3.0, github.com/dkaraush/tinyasr) recognition worker, single thread.
+// TinyASR (Telegram, Apache-2.0, github.com/dkaraush/tinyasr) recognition worker, single thread.
 // Adapted from tinyasr's web demo. Messages:
 //  {type:"init", wasm, vad, para, model}  -> {type:"ready"}
 //  {type:"start", lang}                    (new streaming session)
